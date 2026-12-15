@@ -168,8 +168,11 @@ def _deduplicate(records: list[QuestionRecord]) -> list[QuestionRecord]:
 
 def _enrich_with_llm(records: list[QuestionRecord], transcript: Transcript, ocr: list[OCRResult], config: PipelineConfig) -> None:
     """Use the configured model only for low-confidence or missing structure."""
-    context = "\n".join(item.text for item in transcript.segments)
-    context += "\n" + "\n".join(item.text for item in (result for result in ocr))
+    def stamp(seconds: float) -> str:
+        return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
+
+    context = "\n".join(f"[{stamp(item.start_seconds)}] {item.text}" for item in transcript.segments)
+    context += "\n" + "\n".join(f"[slide {stamp(result.frame.timestamp_seconds)}] {result.text}" for result in ocr)
     schema: dict[str, Any] = {
         "type": "array",
         "items": {"type": "object", "properties": {"prompt": {"type": "string"}, "options": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "text": {"type": "string"}}}}, "answer": {"type": ["string", "null"]}, "explanation": {"type": ["string", "null"]}}, "required": ["prompt"]},
@@ -180,9 +183,22 @@ def _enrich_with_llm(records: list[QuestionRecord], transcript: Transcript, ocr:
         if output_language.lower() == "same"
         else f"Write the result in {output_language}. Translate only when necessary and do not invent missing answers."
     )
+    if records:
+        task = ("Extract exam questions, options, answers, and explanations from this evidence. "
+                f"{language_instruction} Do not invent missing answers. Return JSON.\n\n")
+    else:
+        # A normal lecture with no written questions: write questions that test what it teaches.
+        task = (f"This lecture contains no ready-made questions. Write {min(config.task.max_items, 6)} exam-style "
+                "multiple-choice questions (4 options labelled A-D, one correct) that test the key ideas actually "
+                "taught in this evidence. Base every question only on the evidence. Give the correct option label as "
+                "the answer and a one-sentence explanation that ends with the time in the lecture where it is explained, "
+                "like (from 03:12). "
+                + ("Write everything in the same language as the lecture. " if output_language.lower() == "same"
+                   else f"Write the questions, options and explanations in {output_language}. ")
+                + "Every question MUST have its 4 options and its correct answer label. "
+                "Keep technical terms in English. Return JSON.\n\n")
     result = generate(
-        "Extract exam questions, options, answers, and explanations from this evidence. "
-        f"{language_instruction} Do not invent missing answers. Return JSON.\n\n" + context,
+        task + context,
         config.llm,
         images=[item.frame.path for item in ocr if item.confidence is None or item.confidence < config.ocr.confidence_threshold][:4],
         schema=schema,
