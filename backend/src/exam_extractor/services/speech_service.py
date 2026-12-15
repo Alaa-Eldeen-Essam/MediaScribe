@@ -81,7 +81,12 @@ def _faster_whisper(audio: Path, config: SpeechConfig) -> Transcript:
 
     device, compute_type = _resolve_device(config)
     try:
-        model = WhisperModel(config.model, device=device, compute_type=compute_type)
+        model_name = config.model
+        if (config.language or "auto") != "en" and model_name.endswith(".en"):
+            # ".en" models only understand English; use the multilingual model of the same size
+            # for Arabic, mixed Arabic/English, or auto-detected speech.
+            model_name = model_name[: -len(".en")]
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
         segments, info = model.transcribe(
             _decode_audio(audio),
             language=config.language,

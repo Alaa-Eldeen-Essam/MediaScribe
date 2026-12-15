@@ -1,10 +1,13 @@
 """Question-bank extraction from normalized speech and OCR evidence."""
 
+import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from ..config import PipelineConfig
+from ..errors import ExtractorError
 from ..models import AnswerOption, EvidenceKind, EvidenceRef, OCRResult, QuestionRecord, Transcript
 from .llm_service import generate
 from .review_service import mark_for_review
@@ -45,8 +48,86 @@ def extract_questions(transcript: Transcript, ocr: list[OCRResult], config: Pipe
             records.append(record)
     records = _deduplicate(records)
     if config.llm.enabled and (not records or any((item.confidence or 0) < 0.7 for item in records)):
-        _enrich_with_llm(records, transcript, ocr, config)
+        try:
+            _enrich_with_llm(records, transcript, ocr, config)
+        except ExtractorError as exc:
+            # Keep the rule-based questions when the model is unavailable (e.g. HTTP 503).
+            for record in records:
+                record.warnings.append(f"LLM enrichment skipped: {exc}")
+    records = _drop_fragments(records)
+    if config.llm.enabled and records and config.llm.output_language.lower() not in {"same", ""}:
+        # Small batches with a larger output budget: translated text (Arabic especially) needs
+        # more tokens, and a cut-off reply is invalid JSON.
+        llm = replace(config.llm, max_tokens=max(config.llm.max_tokens, 8192))
+        for start in range(0, len(records), 3):
+            batch = records[start:start + 3]
+            try:
+                _translate_records(batch, llm)
+            except ExtractorError as exc:
+                for record in batch:
+                    record.warnings.append(f"Translation skipped: {exc}")
     return mark_for_review(records, config.review)
+
+
+def _drop_fragments(records: list[QuestionRecord]) -> list[QuestionRecord]:
+    """Drop questions with at most one option whose text is only the tail of a fuller question.
+
+    OCR often catches the last line of a slide ("Which option meets this requirement?") as its
+    own question; the full question is already in the list.
+    """
+    def norm(text: str) -> str:
+        return re.sub(r"\W+", " ", text.lower()).strip()
+
+    kept = []
+    for record in records:
+        short = norm(record.prompt)
+        if len(record.options) <= 1 and short and any(
+            other is not record and len(norm(other.prompt)) > len(short) and short in norm(other.prompt)
+            for other in records
+        ):
+            continue
+        kept.append(record)
+    return kept
+
+
+def _translate_records(records: list[QuestionRecord], llm: Any) -> None:
+    """Translate questions, options, answers and explanations into the chosen output language."""
+    language = llm.output_language
+    payload = [
+        {"id": r.question_id, "prompt": r.prompt, "options": [{"label": o.label, "text": o.text} for o in r.options],
+         "answer": r.answer, "explanation": r.explanation}
+        for r in records
+    ]
+    option = {"type": "object", "properties": {"label": {"type": "string"}, "text": {"type": "string"}}}
+    schema: dict[str, Any] = {
+        "type": "array",
+        "items": {"type": "object", "properties": {
+            "id": {"type": "string"}, "prompt": {"type": "string"},
+            "options": {"type": "array", "items": option},
+            "answer": {"type": ["string", "null"]}, "explanation": {"type": ["string", "null"]},
+        }, "required": ["id", "prompt"]},
+    }
+    result = generate(
+        f"Translate every field of these exam questions into {language}. Keep the same ids and option "
+        "labels, keep technical terms and product names (for example AWS service names) in English, "
+        "and do not add or remove content. Return JSON.\n\n" + json.dumps(payload, ensure_ascii=False),
+        llm,
+        schema=schema,
+    )
+    if not isinstance(result, list):
+        return
+    by_id = {r.question_id: r for r in records}
+    for item in result:
+        record = by_id.get(str(item.get("id"))) if isinstance(item, dict) else None
+        if record is None or not item.get("prompt"):
+            continue
+        record.prompt = str(item["prompt"])
+        texts = {t.get("label"): t.get("text") for t in item.get("options") or [] if isinstance(t, dict)}
+        record.options = [
+            replace(o, text=str(texts[o.label])) if texts.get(o.label) else o for o in record.options
+        ]
+        record.answer = _optional_text(item.get("answer")) or record.answer
+        record.explanation = _optional_text(item.get("explanation")) or record.explanation
 
 
 def _clean(value: str) -> str:
@@ -91,7 +172,7 @@ def _enrich_with_llm(records: list[QuestionRecord], transcript: Transcript, ocr:
     context += "\n" + "\n".join(item.text for item in (result for result in ocr))
     schema: dict[str, Any] = {
         "type": "array",
-        "items": {"type": "object", "properties": {"prompt": {"type": "string"}, "options": {"type": "array"}, "answer": {"type": ["string", "null"]}, "explanation": {"type": ["string", "null"]}}, "required": ["prompt"]},
+        "items": {"type": "object", "properties": {"prompt": {"type": "string"}, "options": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "text": {"type": "string"}}}}, "answer": {"type": ["string", "null"]}, "explanation": {"type": ["string", "null"]}}, "required": ["prompt"]},
     }
     output_language = config.llm.output_language
     language_instruction = (

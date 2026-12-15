@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Sequence
 from urllib import error as urlerror
@@ -63,14 +64,24 @@ def generate(prompt: str, config: LLMConfig, *, images: Sequence[Path] = (), sch
 
 
 def _key(config: LLMConfig) -> str | None:
-    return config.api_key or (os.environ.get(config.api_key_env) if config.api_key_env else None)
+    """Per-job key first, then the configured env var, then the provider's standard env var."""
+    env = config.api_key_env or next(
+        (item["default_api_key_env"] for item in llm_provider_catalog() if item["id"] == config.provider),
+        None,
+    )
+    return config.api_key or (os.environ.get(env) if env else None)
 
 
 def _post(url: str, payload: dict[str, Any], config: LLMConfig, headers: dict[str, str]) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     request_headers = {"Content-Type": "application/json", **headers}
     last_error: Exception | None = None
-    for _ in range(config.retry_count + 1):
+    attempts = config.retry_count + 1
+    attempt = 0
+    while attempt < attempts:
+        if attempt:
+            time.sleep(min(2 ** attempt, 16))  # back off: 2 s, 4 s, 8 s, 16 s
+        attempt += 1
         try:
             response = request.urlopen(
                 request.Request(url, data=body, headers=request_headers, method="POST"),
@@ -81,6 +92,8 @@ def _post(url: str, payload: dict[str, Any], config: LLMConfig, headers: dict[st
             last_error = exc
             if exc.code not in {408, 429, 500, 502, 503, 504}:
                 break
+            if exc.code in {429, 503}:
+                attempts = max(attempts, 4)  # overload and rate limits usually clear within seconds
         except (urlerror.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             last_error = exc
     if isinstance(last_error, urlerror.HTTPError):

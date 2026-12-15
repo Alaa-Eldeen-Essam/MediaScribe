@@ -83,7 +83,10 @@ def extract_frames(media: Path, target: Path, config: PipelineConfig) -> list[Fr
         filter_value = f"fps=1/{config.frames.fallback_interval_seconds},scale=-2:{config.frames.max_resolution}"
     else:
         filter_value = (
-            f"select='eq(n,0)+gt(scene,{config.frames.scene_threshold})',"
+            # Scene changes, plus at least one frame per fallback interval: consecutive slides with
+            # the same layout change too little to count as a "scene", but their text differs.
+            f"select='eq(n,0)+gt(scene,{config.frames.scene_threshold})"
+            f"+gte(t-prev_selected_t,{config.frames.fallback_interval_seconds})',"
             f"scale=-2:{config.frames.max_resolution}"
         )
     run_checked(
