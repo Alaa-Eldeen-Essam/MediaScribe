@@ -48,6 +48,25 @@ def _resolve_device(config: SpeechConfig) -> tuple[str, str]:
     return device, compute
 
 
+def _decode_audio(audio: Path):
+    """Decode to 16 kHz mono float32 with ffmpeg.
+
+    faster-whisper's own decoder passes ``metadata_errors`` to PyAV, which PyAV 15+ removed,
+    so decoding here keeps local speech working whatever PyAV version is installed.
+    """
+    import subprocess
+
+    import numpy as np
+
+    raw = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-f", "s16le", "-ac", "1",
+         "-ar", "16000", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
+
+
 def _faster_whisper(audio: Path, config: SpeechConfig) -> Transcript:
     try:
         from faster_whisper import WhisperModel
@@ -64,7 +83,7 @@ def _faster_whisper(audio: Path, config: SpeechConfig) -> Transcript:
     try:
         model = WhisperModel(config.model, device=device, compute_type=compute_type)
         segments, info = model.transcribe(
-            str(audio),
+            _decode_audio(audio),
             language=config.language,
             task="translate" if config.translate else "transcribe",
             beam_size=config.beam_size,

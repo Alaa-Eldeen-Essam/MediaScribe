@@ -143,6 +143,25 @@ def _openai(prompt: str, config: LLMConfig, images: Sequence[Path], schema: dict
     return _parse_json_if_possible(content, schema)
 
 
+def _gemini_schema(schema: Any) -> Any:
+    """Convert JSON Schema to the OpenAPI subset Gemini accepts (no type lists, arrays need items)."""
+    if isinstance(schema, list):
+        return [_gemini_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {key: _gemini_schema(value) for key, value in schema.items()
+           if key not in {"$schema", "additionalProperties", "title"}}
+    kind = out.get("type")
+    if isinstance(kind, list):
+        types = [item for item in kind if item != "null"]
+        out["type"] = types[0] if types else "string"
+        if "null" in kind:
+            out["nullable"] = True
+    if out.get("type") == "array" and "items" not in out:
+        out["items"] = {"type": "string"}
+    return out
+
+
 def _gemini(prompt: str, config: LLMConfig, images: Sequence[Path], schema: dict[str, Any] | None) -> Any:
     key = _key(config)
     if not config.model or not key:
@@ -159,7 +178,10 @@ def _gemini(prompt: str, config: LLMConfig, images: Sequence[Path], schema: dict
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image.read_bytes()).decode("ascii")}})
     generation = {"temperature": config.temperature, "maxOutputTokens": config.max_tokens}
     if schema:
-        generation.update({"responseMimeType": "application/json", "responseSchema": schema})
+        generation.update({"responseMimeType": "application/json", "responseSchema": _gemini_schema(schema)})
+    if "flash" in config.model:
+        # Flash models count "thinking" tokens against maxOutputTokens, which truncates JSON output.
+        generation["thinkingConfig"] = {"thinkingBudget": 0}
     payload = {"contents": [{"parts": parts}], "generationConfig": generation}
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.model}:generateContent"
     data = _post(url, payload, config, {"x-goog-api-key": key})
