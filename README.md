@@ -21,6 +21,15 @@ The repository and Python package still contain the historical
 branded SourceFlow and the Docker image keeps its existing name:
 `alaaeldeenessam/exam-video-extractor`.
 
+
+## Screenshots
+
+**A 5-minute English lecture with no questions in it → 6 exam questions with answers and the minute they were explained**
+![A 5-minute English lecture with no questions in it → 6 exam questions with answers and the minute they were explained](docs/screenshots/qe_results_english.png)
+
+**Arabic lecture → Arabic questions, English technical terms kept**
+![Arabic lecture → Arabic questions, English technical terms kept](docs/screenshots/qe_results_arabic.png)
+
 ## Choose an installation path
 
 | Path | Best for | Requirements |
